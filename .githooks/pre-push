@@ -1,0 +1,31 @@
+#!/bin/sh
+# Nadie empuja directo a main: todo entra por PR (CONTRIBUTING.md). Única excepción: crear main en el
+# remoto con el commit raíz vacío del proyecto nuevo (sin padres y con el árbol vacío), que no tiene
+# nada que verificar.
+# Git entrega por stdin una línea por rama: <ref local> <sha local> <ref remota> <sha remota>.
+zero=0000000000000000000000000000000000000000
+empty_tree=$(git hash-object -t tree /dev/null)
+gate=0
+
+# Lee los encabezados del objeto commit, sin referencias de reemplazo. En un clon superficial el
+# padre no se puede resolver aunque exista, así que no basta con que git rev-parse falle.
+is_empty_root() {
+    headers=$(git --no-replace-objects cat-file commit "$1" 2>/dev/null) || return 1
+    headers=$(printf '%s\n' "$headers" | sed '/^$/q')
+    printf '%s\n' "$headers" | grep -q "^tree $empty_tree\$" || return 1
+    ! printf '%s\n' "$headers" | grep -q '^parent '
+}
+
+while read local_ref local_sha remote_ref remote_sha; do
+    if [ "$remote_ref" = "refs/heads/main" ]; then
+        if [ "$remote_sha" = "$zero" ] && is_empty_root "$local_sha"; then
+            continue
+        fi
+        echo "Push directo a main bloqueado: abre un PR." >&2
+        exit 1
+    fi
+    gate=1
+done
+# Si lo único que se empuja es la raíz vacía de main, no hay cambios que verificar.
+[ "$gate" = 1 ] || exit 0
+exec pwsh -NoProfile -File scripts/Gate.ps1 -Scope changed -NoEvidence

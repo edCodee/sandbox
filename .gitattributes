@@ -1,0 +1,19 @@
+# Finales de línea: LF en el repositorio y en la copia de trabajo, en todos los equipos.
+# El CI corre en Linux, y los hooks, los scripts de shell y los .env los consume Linux:
+# con CRLF el shebang falla y un retorno de carro al final de un valor rompe una credencial.
+* text=auto eol=lf
+
+# Binarios: Git no altera sus bytes ni intenta mostrar diferencias de texto.
+*.png   binary
+*.jpg   binary
+*.jpeg  binary
+*.gif   binary
+*.webp  binary
+*.ico   binary
+*.pdf   binary
+*.ttf   binary
+*.otf   binary
+*.woff  binary
+*.woff2 binary
+*.zip   binary
+*.jar   binary
