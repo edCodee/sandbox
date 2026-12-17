@@ -199,9 +199,6 @@ Invoke-GateStep 'repo' 'secrets' {
     if (-not (Get-Command gitleaks -ErrorAction SilentlyContinue)) {
         throw 'Gitleaks no está instalado: winget install --id Gitleaks.Gitleaks --exact --version 8.30.1'
     }
-    # --config explícito: una variable de entorno no puede cambiar las reglas.
-    # --redact: el log nunca muestra el valor encontrado.
-    $common = @('--config', (Join-Path $root '.gitleaks.toml'), '--redact', '--no-banner', '--exit-code', '99')
     $target = @()
     if ($Quick) {
         $target = @('--pre-commit', '--staged')
@@ -216,12 +213,25 @@ Invoke-GateStep 'repo' 'secrets' {
             if ($ahead.Count -gt 0) { $target = @('--log-opts', 'origin/main..HEAD') }
         }
     }
-    gitleaks git @target @common
+    # Las reglas son las de lo que se revisa: el .gitleaks.toml del índice antes de un commit y el de
+    # HEAD al revisar la historia; un cambio solo en la copia de trabajo no las altera. Si no se puede
+    # leer, el paso falla. Se entregan en un archivo temporal que se borra siempre.
+    $configSpec = if ($Quick) { ':.gitleaks.toml' } else { 'HEAD:.gitleaks.toml' }
+    $config = Join-Path ([System.IO.Path]::GetTempPath()) "gitleaks-$([guid]::NewGuid().ToString('N')).toml"
+    try {
+        [System.IO.File]::WriteAllBytes($config, (Get-GitBlobBytes $configSpec))
+        # --config explícito: una variable de entorno no puede cambiar las reglas.
+        # --redact: el log nunca muestra el valor encontrado.
+        gitleaks git @target --config $config --redact --no-banner --exit-code 99
+        $code = $LASTEXITCODE
+    }
+    finally {
+        Remove-Item -LiteralPath $config -Force -ErrorAction Ignore
+    }
     # 99 = posibles secretos; cualquier otro código distinto de 0 = Gitleaks falló.
-    if ($LASTEXITCODE -eq 99) { throw 'Gitleaks encontró posibles secretos (detalle arriba, sin valores)' }
-    if ($LASTEXITCODE -ne 0) { throw "Gitleaks terminó con código $LASTEXITCODE" }
+    if ($code -eq 99) { throw 'Gitleaks encontró posibles secretos (detalle arriba, sin valores)' }
+    if ($code -ne 0) { throw "Gitleaks terminó con código $code" }
 }
-
 Invoke-GateStep 'repo' 'env-files' {
     # Un .env real nunca se versiona, aunque alguien lo fuerce con git add -f.
     $envFiles = @(Get-GitNulList @('ls-files', '-z', '--', ':(glob)**/.env', ':(glob)**/.env.*', ':(exclude,glob)**/.env.example'))

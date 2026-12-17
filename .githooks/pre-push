@@ -5,6 +5,7 @@
 # Git entrega por stdin una línea por rama: <ref local> <sha local> <ref remota> <sha remota>.
 zero=0000000000000000000000000000000000000000
 empty_tree=$(git hash-object -t tree /dev/null)
+head=$(git rev-parse HEAD)
 gate=0
 
 # Lee los encabezados del objeto commit, sin referencias de reemplazo. En un clon superficial el
@@ -24,8 +25,35 @@ while read local_ref local_sha remote_ref remote_sha; do
         echo "Push directo a main bloqueado: abre un PR." >&2
         exit 1
     fi
+    # Borrar otra rama no lleva contenido que verificar.
+    if [ "$local_sha" = "$zero" ]; then
+        continue
+    fi
+    # El gate verifica HEAD: solo se empuja una rama cuyo commit es HEAD.
+    if [ "$local_sha" != "$head" ]; then
+        echo "Solo se empuja la rama activa: $local_ref no es HEAD. Cambia a esa rama y vuelve a empujar." >&2
+        exit 1
+    fi
     gate=1
 done
-# Si lo único que se empuja es la raíz vacía de main, no hay cambios que verificar.
+# Si no hay contenido que verificar (la raíz vacía de main o un borrado), no se ejecuta el gate.
 [ "$gate" = 1 ] || exit 0
+# El gate tiene que ver exactamente el commit que se empuja: el estado se puede leer, no hay cambios
+# sin commit y ningún archivo oculta cambios con assume-unchanged o skip-worktree (git status no los muestra).
+if ! status=$(git status --porcelain); then
+    echo "No se pudo leer el estado del repositorio: no se empuja." >&2
+    exit 1
+fi
+if [ -n "$status" ]; then
+    echo "Hay cambios sin commit: haz commit o guárdalos antes de empujar." >&2
+    exit 1
+fi
+if ! flags=$(git ls-files -v); then
+    echo "No se pudo leer el índice: no se empuja." >&2
+    exit 1
+fi
+if printf '%s\n' "$flags" | LC_ALL=C grep -q '^[a-zS] '; then
+    echo "Hay archivos marcados con assume-unchanged o skip-worktree: quita la marca antes de empujar." >&2
+    exit 1
+fi
 exec pwsh -NoProfile -File scripts/Gate.ps1 -Scope changed -NoEvidence
