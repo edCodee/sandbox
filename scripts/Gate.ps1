@@ -248,7 +248,8 @@ Invoke-GateStep 'repo' 'env-examples' {
         $content = @(git show ":$file")
         if ($LASTEXITCODE -ne 0) { throw "git show :$file terminó con código $LASTEXITCODE" }
         for ($i = 0; $i -lt $content.Count; $i++) {
-            if ($content[$i] -notmatch '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$') { continue }
+            # "export CLAVE=valor" es una declaración válida en un archivo de entorno: también se revisa.
+            if ($content[$i] -notmatch '^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$') { continue }
             $key = $Matches[1]
             $value = $Matches[2].Trim().Trim('"', "'")
             if ($key -match $secretKey -and ($value -notin @('', 'CHANGE_ME'))) { "${file}:$($i + 1) ($key)" }
