@@ -1,0 +1,7 @@
+# Configuración de Gitleaks del repositorio.
+# Parte de las reglas por defecto. Cada excepción que se agregue aquí lleva
+# su motivo y el hallazgo que la justifica; nunca se excluyen carpetas enteras.
+title = "sandbox"
+
+[extend]
+useDefault = true

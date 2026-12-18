@@ -1,0 +1,3 @@
+#!/bin/sh
+# Antes de cada commit: el gate rápido. Detiene secretos y CRLF antes de que existan en el historial.
+exec pwsh -NoProfile -File scripts/Gate.ps1 -Quick -NoEvidence
