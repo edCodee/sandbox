@@ -22,7 +22,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      # La acción va fijada por SHA porque una etiqueta se puede mover; la etiqueta queda en el comentario.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # -Scope changed compara contra origin/main: necesita el historial completo.
           fetch-depth: 0

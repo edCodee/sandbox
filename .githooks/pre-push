@@ -1,11 +1,17 @@
 #!/bin/sh
 # Nadie empuja directo a main: todo entra por PR (CONTRIBUTING.md). Única excepción: crear main en el
 # remoto con el commit raíz vacío del proyecto nuevo (sin padres y con el árbol vacío), que no tiene
-# nada que verificar.
+# nada que verificar. Las etiquetas solo se crean, nunca se mueven ni se borran, y solo sobre un commit que
+# ya está en main del destino al que se empuja.
 # Git entrega por stdin una línea por rama: <ref local> <sha local> <ref remota> <sha remota>.
 zero=0000000000000000000000000000000000000000
+# La URL a la que realmente se empuja (segundo argumento del hook): las etiquetas se comparan con el main de
+# ese destino, leído en el servidor. La referencia de seguimiento local puede ser de otro servidor (pushurl).
+url=$2
 empty_tree=$(git hash-object -t tree /dev/null)
 head=$(git rev-parse HEAD)
+# La rama activa. Con HEAD separado queda vacía y no se empuja contenido: no habría una rama verificada.
+head_ref=$(git symbolic-ref -q HEAD)
 gate=0
 
 # Lee los encabezados del objeto commit, sin referencias de reemplazo. En un clon superficial el
@@ -25,22 +31,113 @@ while read local_ref local_sha remote_ref remote_sha; do
         echo "Push directo a main bloqueado: abre un PR." >&2
         exit 1
     fi
+    # Etiquetas: solo se crean, sobre un commit que ya está en main del destino (ya pasó su gate en el CI).
+    # No traen contenido nuevo, así que no ejecutan el gate. Mover o borrar una etiqueta publicada se rechaza.
+    # El hook evita errores; no sustituye una regla del servidor, porque --no-verify lo salta.
+    case "$remote_ref" in
+        refs/tags/*)
+            if [ "$local_sha" = "$zero" ]; then
+                echo "No se borra una etiqueta publicada: $remote_ref." >&2
+                exit 1
+            fi
+            if [ "$remote_sha" != "$zero" ]; then
+                echo "No se mueve una etiqueta publicada: $remote_ref." >&2
+                exit 1
+            fi
+            # git replace y los grafts locales cambian la historia que ve Git sin cambiar el servidor: las consultas
+            # de la etiqueta usan los objetos originales (--no-replace-objects), y un clon con info/grafts se rechaza,
+            # porque esa opción no los neutraliza.
+            # GIT_GRAFT_FILE pone los grafts en otra ruta. Se rechaza sin leer su valor: la sustitución de comandos quita
+            # los saltos de línea finales de una ruta, y se comprobaría un archivo distinto del que usa Git.
+            if [ -n "${GIT_GRAFT_FILE+x}" ]; then
+                echo "La variable GIT_GRAFT_FILE está definida: no se puede verificar la historia de la etiqueta $remote_ref; quítala antes de empujarla." >&2
+                exit 1
+            fi
+            if ! grafts=$(git rev-parse --git-path info/grafts) || [ -z "$grafts" ]; then
+                echo "No se pudo ubicar info/grafts en este clon: no se empuja la etiqueta $remote_ref." >&2
+                exit 1
+            fi
+            if [ -e "$grafts" ]; then
+                echo "Este clon tiene info/grafts: no se puede verificar la historia de la etiqueta $remote_ref; quítalos antes de empujarla." >&2
+                exit 1
+            fi
+            if ! commit=$(git --no-replace-objects rev-parse --verify --quiet "$local_sha^{commit}"); then
+                echo "La etiqueta $remote_ref no apunta a un commit: no se empuja." >&2
+                exit 1
+            fi
+            # Git puede volver a reescribir la URL en una invocación nueva (url.<base>.insteadOf): si la consulta no
+            # apuntaría al mismo destino que el push, no se puede verificar main con seguridad. --get-url no se conecta.
+            if ! resolved=$(git ls-remote --get-url "$url" 2>/dev/null); then
+                echo "No se pudo verificar el destino real del push: no se empuja la etiqueta $remote_ref." >&2
+                exit 1
+            fi
+            if [ "$resolved" != "$url" ]; then
+                echo "Git reescribe el destino de la consulta (insteadOf): no se puede verificar main con seguridad; no se empuja la etiqueta $remote_ref." >&2
+                exit 1
+            fi
+            # El main del destino real, leído en el servidor: la referencia de seguimiento local puede ser de otro
+            # servidor (pushurl) o estar obsoleta. Los mensajes no muestran la URL: puede llevar credenciales.
+            if ! listing=$(GIT_TERMINAL_PROMPT=0 git ls-remote --refs "$url" refs/heads/main 2>/dev/null); then
+                echo "No se pudo leer main en el destino real del push: no se empuja la etiqueta $remote_ref." >&2
+                exit 1
+            fi
+            # ls-remote también compara por sufijo (por ejemplo, refs/heads/a/refs/heads/main): solo vale la línea
+            # cuyo nombre es exactamente refs/heads/main, y tiene que haber una sola.
+            if ! dest_main=$(printf '%s\n' "$listing" | awk -F'\t' '$2 == "refs/heads/main" { sha = $1; n++ } END { if (n != 1) exit 1; print sha }'); then
+                echo "El destino real del push no tiene exactamente un main (refs/heads/main): no se empuja la etiqueta $remote_ref." >&2
+                exit 1
+            fi
+            case "$dest_main" in
+                *[!0-9a-f]*|'') dest_main= ;;
+            esac
+            if [ "${#dest_main}" -ne 40 ]; then
+                echo "La respuesta del destino real sobre main no es válida: no se empuja la etiqueta $remote_ref." >&2
+                exit 1
+            fi
+            if ! git --no-replace-objects cat-file -e "$dest_main^{commit}" 2>/dev/null; then
+                echo "El main del destino ($dest_main) no está en este clon: ejecuta git fetch antes de empujar la etiqueta." >&2
+                exit 1
+            fi
+            # merge-base termina con 0 si es ancestro, con 1 si no lo es y con otro código si falla.
+            git --no-replace-objects merge-base --is-ancestor "$commit" "$dest_main"
+            ancestor=$?
+            if [ "$ancestor" -eq 1 ]; then
+                echo "La etiqueta $remote_ref apunta a un commit que no está en main del destino real del push: solo se etiqueta lo que ya pasó su gate." >&2
+                exit 1
+            fi
+            if [ "$ancestor" -ne 0 ]; then
+                echo "No se pudo comprobar si la etiqueta $remote_ref está en main del destino: no se empuja." >&2
+                exit 1
+            fi
+            continue
+            ;;
+    esac
     # Borrar otra rama no lleva contenido que verificar.
     if [ "$local_sha" = "$zero" ]; then
         continue
     fi
-    # El gate verifica HEAD: solo se empuja una rama cuyo commit es HEAD.
+    # El gate verifica HEAD: solo se empuja la rama activa, por su nombre o como HEAD, y su commit
+    # tiene que ser HEAD. Otra rama que apunte al mismo commit tampoco se empuja.
+    if [ -z "$head_ref" ]; then
+        echo "No hay una rama activa (HEAD separado): cambia a la rama que quieres empujar." >&2
+        exit 1
+    fi
+    if [ "$local_ref" != "$head_ref" ] && [ "$local_ref" != "HEAD" ]; then
+        echo "Solo se empuja la rama activa: $local_ref no es $head_ref. Cambia a esa rama y vuelve a empujar." >&2
+        exit 1
+    fi
     if [ "$local_sha" != "$head" ]; then
-        echo "Solo se empuja la rama activa: $local_ref no es HEAD. Cambia a esa rama y vuelve a empujar." >&2
+        echo "Solo se empuja el commit de HEAD: $local_ref no apunta a HEAD." >&2
         exit 1
     fi
     gate=1
 done
-# Si no hay contenido que verificar (la raíz vacía de main o un borrado), no se ejecuta el gate.
+# Si no hay contenido que verificar (la raíz vacía de main, un borrado o solo etiquetas), no se ejecuta el gate.
 [ "$gate" = 1 ] || exit 0
 # El gate tiene que ver exactamente el commit que se empuja: el estado se puede leer, no hay cambios
 # sin commit y ningún archivo oculta cambios con assume-unchanged o skip-worktree (git status no los muestra).
-if ! status=$(git status --porcelain); then
+# --untracked-files=all: la configuración local (status.showUntrackedFiles) no oculta los archivos nuevos.
+if ! status=$(git status --porcelain --untracked-files=all); then
     echo "No se pudo leer el estado del repositorio: no se empuja." >&2
     exit 1
 fi
@@ -52,8 +149,16 @@ if ! flags=$(git ls-files -v); then
     echo "No se pudo leer el índice: no se empuja." >&2
     exit 1
 fi
-if printf '%s\n' "$flags" | LC_ALL=C grep -q '^[a-zS] '; then
+# grep termina con 0 si encuentra marcas, con 1 si no hay ninguna y con 2 o más si falla: un fallo no
+# puede leerse como "sin marcas" (O-03 del PR #32).
+printf '%s\n' "$flags" | LC_ALL=C grep -q '^[a-zS] '
+marked=$?
+if [ "$marked" -eq 0 ]; then
     echo "Hay archivos marcados con assume-unchanged o skip-worktree: quita la marca antes de empujar." >&2
+    exit 1
+fi
+if [ "$marked" -ne 1 ]; then
+    echo "No se pudo comprobar si hay archivos marcados con assume-unchanged o skip-worktree: no se empuja." >&2
     exit 1
 fi
 exec pwsh -NoProfile -File scripts/Gate.ps1 -Scope changed -NoEvidence
