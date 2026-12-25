@@ -71,10 +71,11 @@ Ritual: `git status --short` → `git add <rutas>` → `git status --short` → 
 ## Gate
 
 - **Antes de cada commit**, el hook corre `Gate.ps1 -Quick -NoEvidence`: compila y verifica formato, lint, capas y secretos, sin tests ni contenedores.
-- **Gitleaks** busca secretos: en el commit revisa lo preparado; en el push y en el CI, cada commit de la rama. Se instala una vez con `winget install --id Gitleaks.Gitleaks --exact --version 8.30.1`. Si encuentra algo, no se salta: un secreto que llegó a un commit se rota, aunque se borre después.
+- **Gitleaks** busca secretos: en el commit revisa lo preparado; en el push y en el CI, cada commit de la rama y lo que se agrega al resolver un merge (necesita Git 2.35 o superior). Un merge de tres o más ramas a la vez se rechaza, porque Git no muestra su contenido completo: se unen de una en una. Se instala una vez con `winget install --id Gitleaks.Gitleaks --exact --version 8.30.1`. Si encuentra algo, no se salta: un secreto que llegó a un commit se rota, aunque se borre después.
 - **Antes de cada push**, el hook corre todos los pasos de los componentes que cambiaron (`-Scope changed -NoEvidence`).
 - **A mano, sin dejar evidencia:** `pwsh -NoProfile -File scripts/Gate.ps1 -Scope <componente> -NoEvidence`.
 - **Cierre de sprint:** `pwsh -NoProfile -File scripts/Gate.ps1 -Scope all -Sprint NN`, que escribe `docs/evidence/sprint-NN/gate.txt`.
+- **`gate.txt` registra a propósito quién y dónde:** el `user.name` de Git y el nombre del equipo. Es la trazabilidad del cierre y la única excepción a la regla de no poner datos personales en la evidencia. Quien no quiera publicarlos usa un `user.name` y un nombre de equipo neutros.
 - Nunca `--no-verify`.
 
 ## Tablero

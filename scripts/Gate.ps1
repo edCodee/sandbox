@@ -69,12 +69,33 @@ function Invoke-GateStep([string] $Component, [string] $Step, [scriptblock] $Act
     }
 }
 
-# Lista de Git separada por NUL (-z): las rutas llegan sin comillas ni escapes, con cualquier
-# carácter, sin depender de core.quotePath.
+# Lista de Git separada por NUL (-z): las rutas llegan sin comillas ni escapes, con cualquier carácter, sin
+# depender de core.quotePath. Se leen todos los bytes desde el proceso y después se decodifican en UTF-8 estricto:
+# PowerShell parte en líneas la salida de un comando nativo, y una decodificación permisiva convertiría dos
+# nombres distintos en el mismo. Un nombre que no es UTF-8 válido hace fallar el paso; no se confunde con otro.
 function Get-GitNulList([string[]] $GitArgs) {
-    $raw = @(git @GitArgs)
-    if ($LASTEXITCODE -ne 0) { throw "git $($GitArgs -join ' ') terminó con código $LASTEXITCODE" }
-    @(($raw -join "`n") -split "`0" | Where-Object { $_ -ne '' })
+    $start = [System.Diagnostics.ProcessStartInfo]::new('git')
+    foreach ($argument in $GitArgs) { $start.ArgumentList.Add($argument) }
+    $start.WorkingDirectory = $root
+    $start.UseShellExecute = $false
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $process = [System.Diagnostics.Process]::Start($start)
+    try {
+        # stderr se lee en paralelo: si su búfer se llenara, git se bloquearía y stdout no terminaría.
+        $errors = $process.StandardError.ReadToEndAsync()
+        $buffer = [System.IO.MemoryStream]::new()
+        $process.StandardOutput.BaseStream.CopyTo($buffer)
+        $process.WaitForExit()
+        if ($process.ExitCode -ne 0) { throw "git $($GitArgs -join ' ') terminó con código $($process.ExitCode): $($errors.Result.Trim())" }
+        # Se decodifica después de leer todo: un error de decodificación no deja a git esperando con la salida a medias.
+        try { $decoded = [System.Text.UTF8Encoding]::new($false, $true).GetString($buffer.ToArray()) }
+        catch { throw "git $($GitArgs -join ' ') devolvió una ruta que no es UTF-8 válido: no se revisa para no confundirla con otra." }
+        @($decoded.Split([char]0) | Where-Object { $_ -ne '' })
+    }
+    finally {
+        $process.Dispose()
+    }
 }
 
 # Bytes exactos de un objeto de Git. PowerShell decodifica como texto la salida de un comando
@@ -109,17 +130,18 @@ function Get-GitEolEntries {
     })
 }
 
-# Archivos que el índice declara binarios (-text). Los atributos se leen del .gitattributes
-# preparado (--cached): uno modificado sin git add no cambia lo que se revisa. El attr/ de
-# git ls-files --eol sale de la copia de trabajo y por eso no sirve para decidir.
-function Get-GitIndexBinarySet([string[]] $Paths) {
-    $set = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-    if ($Paths.Count -eq 0) { return , $set }
+# Clase de cada ruta según los atributos del índice: 'text' si declara text o eol, 'binary' si declara
+# -text, y 'auto' si deja decidir a Git (text=auto o sin atributo). Los atributos se leen del .gitattributes
+# preparado (--cached): uno modificado sin git add no cambia lo que se revisa. El attr/ de git ls-files --eol
+# sale de la copia de trabajo y la clasificación i/ es una heurística de Git: ninguno sirve para decidir.
+function Get-GitIndexTextClass([string[]] $Paths) {
+    $class = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
+    if ($Paths.Count -eq 0) { return , $class }
     $utf8 = [System.Text.UTF8Encoding]::new($false)
     $start = [System.Diagnostics.ProcessStartInfo]::new('git')
     # core.attributesFile a /dev/null: los atributos globales del usuario no cuentan. GIT_ATTR_NOSYSTEM:
     # tampoco los de la instalación de Git. Los de .git/info/attributes los rechaza repo/attributes.
-    foreach ($argument in '-c', 'core.attributesFile=/dev/null', 'check-attr', '--cached', '--stdin', '-z', 'text') { $start.ArgumentList.Add($argument) }
+    foreach ($argument in '-c', 'core.attributesFile=/dev/null', 'check-attr', '--cached', '--stdin', '-z', 'text', 'eol') { $start.ArgumentList.Add($argument) }
     $start.Environment['GIT_ATTR_NOSYSTEM'] = '1'
     $start.WorkingDirectory = $root
     $start.UseShellExecute = $false
@@ -127,22 +149,38 @@ function Get-GitIndexBinarySet([string[]] $Paths) {
     $start.RedirectStandardOutput = $true
     $start.RedirectStandardError = $true
     $start.StandardInputEncoding = $utf8
-    $start.StandardOutputEncoding = $utf8
     $process = [System.Diagnostics.Process]::Start($start)
     try {
         # stdout y stderr se leen en paralelo mientras se escriben las rutas: git responde a medida que lee.
-        $output = $process.StandardOutput.ReadToEndAsync()
+        $buffer = [System.IO.MemoryStream]::new()
+        $copy = $process.StandardOutput.BaseStream.CopyToAsync($buffer)
         $errors = $process.StandardError.ReadToEndAsync()
         $process.StandardInput.Write(($Paths -join "`0") + "`0")
         $process.StandardInput.Close()
         $process.WaitForExit()
+        $copy.Wait()
         if ($process.ExitCode -ne 0) { throw "git check-attr --cached terminó con código $($process.ExitCode): $($errors.Result.Trim())" }
         # Con -z, la salida son ternas separadas por NUL: ruta, atributo y valor.
-        $fields = $output.Result.Split([char]0)
+        $textValue = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
+        $eolValue = [System.Collections.Generic.Dictionary[string, string]]::new([System.StringComparer]::Ordinal)
+        # Mismo UTF-8 estricto que las listas de rutas: una ruta que no se puede leer sin cambiarla hace fallar el paso.
+        try { $decoded = [System.Text.UTF8Encoding]::new($false, $true).GetString($buffer.ToArray()) }
+        catch { throw 'git check-attr devolvió una ruta que no es UTF-8 válido: no se revisa para no confundirla con otra.' }
+        $fields = $decoded.Split([char]0)
         for ($i = 0; $i + 2 -lt $fields.Count; $i += 3) {
-            if ($fields[$i + 2] -ceq 'unset') { [void]$set.Add($fields[$i]) }
+            if ($fields[$i + 1] -ceq 'text') { $textValue[$fields[$i]] = $fields[$i + 2] }
+            elseif ($fields[$i + 1] -ceq 'eol') { $eolValue[$fields[$i]] = $fields[$i + 2] }
         }
-        return , $set
+        foreach ($path in $Paths) {
+            $text = $null
+            if (-not $textValue.TryGetValue($path, [ref]$text)) { $text = 'unspecified' }
+            $eol = $null
+            if (-not $eolValue.TryGetValue($path, [ref]$eol)) { $eol = 'unspecified' }
+            $class[$path] = if ($text -ceq 'unset') { 'binary' }
+                elseif ($text -ceq 'set' -or ($text -ceq 'unspecified' -and $eol -cin @('lf', 'crlf'))) { 'text' }
+                else { 'auto' }
+        }
+        return , $class
     }
     finally {
         $process.Dispose()
@@ -167,8 +205,8 @@ Invoke-GateStep 'repo' 'line-endings' {
     # Ningún archivo de texto llega al repositorio con CRLF. Se mira el índice: su contenido y sus
     # atributos preparados. Un archivo declarado binario con -text conserva sus bytes.
     $entries = @(Get-GitEolEntries)
-    $binary = Get-GitIndexBinarySet @($entries | ForEach-Object Path)
-    $bad = @($entries | Where-Object { $_.Info -match '^i/(crlf|mixed)\s' -and -not $binary.Contains($_.Path) } |
+    $class = Get-GitIndexTextClass @($entries | ForEach-Object Path)
+    $bad = @($entries | Where-Object { $_.Info -match '^i/(crlf|mixed)\s' -and $class[$_.Path] -cne 'binary' } |
         ForEach-Object Path)
     if ($bad.Count -gt 0) { throw "CRLF en el índice: $($bad -join '; ')" }
 }
@@ -176,13 +214,13 @@ Invoke-GateStep 'repo' 'encoding' {
     # Todo archivo de texto es UTF-8 válido, sin BOM, y termina con un salto de línea. Se revisa
     # el índice, no la copia de trabajo: su contenido y sus atributos preparados son exactamente lo
     # que entra al commit, aunque el archivo o el .gitattributes cambien después del git add.
-    # Texto es lo que Git trata como texto (i/lf, o i/none si no tiene ningún salto) y no está
-    # declarado binario con -text.
+    # Texto es lo que .gitattributes declara texto (text o eol) y, sin declaración, lo que Git detecta
+    # como texto (i/lf, o i/none si no tiene ningún salto). Lo declarado binario con -text nunca se revisa.
     $strict = [System.Text.UTF8Encoding]::new($false, $true)
     $entries = @(Get-GitEolEntries)
-    $binary = Get-GitIndexBinarySet @($entries | ForEach-Object Path)
+    $class = Get-GitIndexTextClass @($entries | ForEach-Object Path)
     $bad = @(foreach ($entry in $entries) {
-        if ($entry.Info -notmatch '^i/(lf|none)\s' -or $binary.Contains($entry.Path)) { continue }
+        if ($class[$entry.Path] -ceq 'binary' -or ($class[$entry.Path] -ceq 'auto' -and $entry.Info -notmatch '^i/(lf|none)\s')) { continue }
         $bytes = Get-GitBlobBytes ":$($entry.Path)"
         if ($bytes.Length -eq 0) { continue }
         $problems = @()
@@ -204,20 +242,39 @@ Invoke-GateStep 'repo' 'secrets' {
         $target = @('--pre-commit', '--staged')
     }
     else {
+        # --remerge-diff (Git 2.35 o superior): sin él, git log no muestra los merges y un secreto agregado al resolver
+        # un conflicto pasaba sin verse (O-01 del PR #2 de sandbox). Compara con el merge automático, así que no atribuye
+        # a la rama lo que ya estaba en main.
+        $log = @('--full-history', '--all', '--remerge-diff')
         # Sin origin/main, o sin commits propios sobre él (un push a main), se revisa todo el
         # historial: un rango vacío no revisaría nada.
         git rev-parse --verify --quiet origin/main | Out-Null
         if ($LASTEXITCODE -eq 0) {
             $ahead = @(git rev-list origin/main..HEAD)
             if ($LASTEXITCODE -ne 0) { throw "git rev-list terminó con código $LASTEXITCODE" }
-            if ($ahead.Count -gt 0) { $target = @('--log-opts', 'origin/main..HEAD') }
+            if ($ahead.Count -gt 0) { $log = @('--remerge-diff', 'origin/main..HEAD') }
         }
+        # Gitleaks termina con código 0 aunque git log falle, así que aprobaría sin revisar nada: un Git sin --remerge-diff
+        # o un objeto que falta. La misma lectura se hace antes con Git, y su fallo detiene el paso.
+        # Con un merge de tres o más padres, Git avisa, omite su diff y termina con código 0: Gitleaks no vería lo que se
+        # agregó en él (B-01 del PR #57). No se puede revisar, así que no se aprueba.
+        $range = @($log | Where-Object { $_ -notin @('--remerge-diff', '--full-history') })
+        $octopus = @(git rev-list --min-parents=3 @range)
+        if ($LASTEXITCODE -ne 0) { throw "git rev-list terminó con código $LASTEXITCODE" }
+        if ($octopus.Count -gt 0) {
+            $names = @($octopus | ForEach-Object { $_.Substring(0, 12) }) -join ', '
+            throw "Merges de más de dos padres, que Git no muestra completos y Gitleaks no puede revisar: $names. Une las ramas de una en una"
+        }
+        git log -p -U0 @log > $null
+        if ($LASTEXITCODE -ne 0) { throw "git log terminó con código ${LASTEXITCODE}: Gitleaks no revisaría toda la historia (--remerge-diff necesita Git 2.35 o superior)" }
+        $target = @('--log-opts', ($log -join ' '))
     }
     # Las reglas son las de lo que se revisa: el .gitleaks.toml del índice antes de un commit y el de
     # HEAD al revisar la historia; un cambio solo en la copia de trabajo no las altera. Si no se puede
     # leer, el paso falla. Se entregan en un archivo temporal que se borra siempre.
     $configSpec = if ($Quick) { ':.gitleaks.toml' } else { 'HEAD:.gitleaks.toml' }
     $config = Join-Path ([System.IO.Path]::GetTempPath()) "gitleaks-$([guid]::NewGuid().ToString('N')).toml"
+    $cleanupError = ''
     try {
         [System.IO.File]::WriteAllBytes($config, (Get-GitBlobBytes $configSpec))
         # --config explícito: una variable de entorno no puede cambiar las reglas.
@@ -226,11 +283,19 @@ Invoke-GateStep 'repo' 'secrets' {
         $code = $LASTEXITCODE
     }
     finally {
-        Remove-Item -LiteralPath $config -Force -ErrorAction Ignore
+        # File.Delete nunca pide confirmación: Remove-Item pregunta ante una carpeta con contenido y dejaría el gate
+        # esperando. Si no se puede borrar, la comprobación de abajo lo informa.
+        try { [System.IO.File]::Delete($config) } catch { $cleanupError = $_.Exception.Message }
     }
+    # Un temporal que no se pudo borrar queda fuera del repositorio y nadie lo revisaría: el paso falla y lo nombra,
+    # también junto a otro fallo (M-02 del PR #32).
+    # Un error al borrar cuenta aunque el archivo ya no se vea: sin acceso a la carpeta, "no existe" no demuestra nada (O-02 del PR #42).
+    $left = $cleanupError -or (Test-Path -LiteralPath $config)
+    $leftNote = if ($left) { "; además, no se pudo confirmar el borrado de la configuración temporal $config" } else { '' }
     # 99 = posibles secretos; cualquier otro código distinto de 0 = Gitleaks falló.
-    if ($code -eq 99) { throw 'Gitleaks encontró posibles secretos (detalle arriba, sin valores)' }
-    if ($code -ne 0) { throw "Gitleaks terminó con código $code" }
+    if ($code -eq 99) { throw "Gitleaks encontró posibles secretos (detalle arriba, sin valores)$leftNote" }
+    if ($code -ne 0) { throw "Gitleaks terminó con código $code$leftNote" }
+    if ($left) { throw "No se pudo confirmar el borrado de la configuración temporal de Gitleaks: $config" }
 }
 Invoke-GateStep 'repo' 'env-files' {
     # Un .env real nunca se versiona, aunque alguien lo fuerce con git add -f.
@@ -377,6 +442,7 @@ function Write-GateEvidence([string] $Verdict) {
         Get-GateToolVersions
         'resultados:'
         $table.Trim()
+        $results | Where-Object { -not $_.Ok } | ForEach-Object { "$($_.Component)/$($_.Step): $($_.Detail)" }
         $testCounts
         $Verdict
     )
@@ -391,7 +457,11 @@ function Write-GateEvidence([string] $Verdict) {
 
 # --- Resumen
 
-$results | Format-Table Component, Step, Ok, Detail -AutoSize | Out-String | Write-Host
+# Sin -Width, la tabla se recorta al ancho de la consola y un detalle largo pierde justo la ruta o la causa.
+$results | Format-Table Component, Step, Ok, Detail -AutoSize | Out-String -Width 4096 | Write-Host
+
+# Cada fallo sale además completo: una tabla siempre tiene un ancho máximo (M-01 del PR #57).
+$results | Where-Object { -not $_.Ok } | ForEach-Object { Write-Host "$($_.Component)/$($_.Step): $($_.Detail)" }
 
 $testCounts | ForEach-Object { Write-Host $_ }
 
